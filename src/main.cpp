@@ -1,4 +1,4 @@
-// Audio Analyzer: lists the sampling rate of every audio file in a folder.
+// Audio Analyzer: lists the sampling rate and bit depth of every audio file in a folder.
 
 #include "audio_info.hpp"
 
@@ -24,7 +24,7 @@ constexpr UINT kScanDone = WM_APP + 1;
 
 struct Song {
     fs::path path;
-    std::optional<uint32_t> rate;
+    std::optional<AudioInfo> info;
 };
 
 struct App {
@@ -101,7 +101,7 @@ bool isExistingFolder(const fs::path& path) {
 }
 
 std::wstring countText(size_t n) {
-    return std::to_wstring(n) + (n == 1 ? L" arquivo de áudio" : L" arquivos de áudio");
+    return std::to_wstring(n) + (n == 1 ? L" audio file" : L" audio files");
 }
 
 // ------------------------------------------------------------------------- UI
@@ -138,16 +138,16 @@ void validateFolder() {
     std::wstring status;
     fs::path valid;
     if (folder.empty()) {
-        app.runHint = L"Selecione uma pasta com arquivos de áudio para habilitar.";
-        status = L"Selecione uma pasta com arquivos de áudio.";
+        app.runHint = L"Select a folder that contains audio files to enable this button.";
+        status = L"Select a folder that contains audio files.";
     } else if (!isExistingFolder(folder)) {
-        app.runHint = status = L"Pasta não encontrada. Use o endereço completo.";
+        app.runHint = status = L"Folder not found. Enter the full path.";
     } else if (const size_t count = listAudioFiles(folder).size(); count == 0) {
-        app.runHint = status = L"Nenhum arquivo de áudio nesta pasta.";
+        app.runHint = status = L"No audio files in this folder.";
     } else {
         valid = folder;
         app.runHint = L"";
-        status = countText(count) + (count == 1 ? L" encontrado." : L" encontrados.");
+        status = countText(count) + L" found.";
     }
 
     // Never leave results on screen that belong to another folder.
@@ -163,7 +163,7 @@ void browseFolder() {
     DWORD options = 0;
     dialog->GetOptions(&options);
     dialog->SetOptions(options | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM);
-    dialog->SetTitle(L"Selecione a pasta com os áudios");
+    dialog->SetTitle(L"Select the folder with the audio files");
     if (!app.folder.empty()) {
         IShellItem* start = nullptr;
         if (SUCCEEDED(SHCreateItemFromParsingName(app.folder.c_str(), nullptr, IID_PPV_ARGS(&start)))) {
@@ -199,12 +199,12 @@ void startScan() {
 
     app.scanned = 0;
     app.scanning = true;
-    app.runHint = L"Análise em andamento.";
+    app.runHint = L"Analysis in progress.";
     updateControls();
     SendMessageW(app.progress, PBM_SETRANGE32, 0, static_cast<LPARAM>(app.songs.size()));
     SendMessageW(app.progress, PBM_SETPOS, 0, 0);
     ShowWindow(app.progress, SW_SHOW);
-    SetWindowTextW(app.status, L"Analisando…");
+    SetWindowTextW(app.status, L"Analyzing…");
     SetTimer(app.window, kProgressTimer, 50, nullptr);
 
     // The UI does not touch app.songs until kScanDone arrives.
@@ -212,7 +212,7 @@ void startScan() {
         std::atomic<size_t> next{0};
         const auto work = [&next] {
             for (size_t i; !app.cancel && (i = next++) < app.songs.size(); ++app.scanned) {
-                app.songs[i].rate = readSampleRate(app.songs[i].path);
+                app.songs[i].info = readAudioInfo(app.songs[i].path);
             }
         };
         const size_t count = std::min<size_t>(std::clamp(std::thread::hardware_concurrency(), 2u, 16u), app.songs.size());
@@ -222,6 +222,16 @@ void startScan() {
         for (auto& worker : workers) worker.join();
         PostMessageW(app.window, kScanDone, 0, 0);
     });
+}
+
+std::wstring depthLabel(const AudioInfo& info) {
+    switch (info.kind) {
+    case SampleKind::Integer: return std::to_wstring(info.bitDepth) + L"-bit";
+    case SampleKind::Float: return std::to_wstring(info.bitDepth) + L"-bit float";
+    case SampleKind::Lossy: return L"N/A (lossy)";
+    case SampleKind::Unknown: break;
+    }
+    return L"Unknown";
 }
 
 void finishScan() {
@@ -237,22 +247,24 @@ void finishScan() {
     for (size_t i = 0; i < app.songs.size(); ++i) {
         const Song& song = app.songs[i];
         std::wstring name = song.path.filename().wstring();
-        std::wstring rate = song.rate ? std::to_wstring(*song.rate) + L" Hz" : L"Não identificado";
-        if (!song.rate) ++unknown;
+        std::wstring rate = song.info ? std::to_wstring(song.info->sampleRate) + L" Hz" : L"Not recognized";
+        std::wstring depth = song.info ? depthLabel(*song.info) : L"";
+        if (!song.info) ++unknown;
         LVITEMW item{};
         item.mask = LVIF_TEXT;
         item.iItem = static_cast<int>(i);
         item.pszText = name.data();
         const int row = ListView_InsertItem(app.list, &item);
         ListView_SetItemText(app.list, row, 1, rate.data());
+        ListView_SetItemText(app.list, row, 2, depth.data());
     }
     SendMessageW(app.list, WM_SETREDRAW, TRUE, 0);
     InvalidateRect(app.list, nullptr, TRUE);
 
     std::wstring summary = countText(app.songs.size());
-    if (unknown) summary += L", " + std::to_wstring(unknown) + (unknown == 1 ? L" não identificado" : L" não identificados");
+    if (unknown) summary += L", " + std::to_wstring(unknown) + L" not recognized";
     SetWindowTextW(app.summary, summary.c_str());
-    SetWindowTextW(app.status, L"Análise concluída.");
+    SetWindowTextW(app.status, L"Analysis complete.");
     updateControls();
 }
 
@@ -272,7 +284,7 @@ void exportCsv() {
     const COMDLG_FILTERSPEC filter{L"CSV (*.csv)", L"*.csv"};
     dialog->SetFileTypes(1, &filter);
     dialog->SetDefaultExtension(L"csv");
-    dialog->SetFileName(L"sampling-rates.csv");
+    dialog->SetFileName(L"audio-analysis.csv");
 
     IShellItem* item = nullptr;
     if (SUCCEEDED(dialog->Show(app.window)) && SUCCEEDED(dialog->GetResult(&item))) {
@@ -281,13 +293,13 @@ void exportCsv() {
         GetLocaleInfoEx(LOCALE_NAME_USER_DEFAULT, LOCALE_SLIST, separator, 8);
 
         std::vector<CsvRow> rows;
-        for (const Song& song : app.songs) rows.push_back({toUtf8(song.path.filename().wstring()), song.rate});
+        for (const Song& song : app.songs) rows.push_back({toUtf8(song.path.filename().wstring()), song.info});
         PWSTR path = nullptr;
         if (SUCCEEDED(item->GetDisplayName(SIGDN_FILESYSPATH, &path))) {
             if (writeFile(path, toCsv(rows, separator[0] == L';' ? ';' : ','))) {
-                SetWindowTextW(app.status, L"CSV exportado.");
+                SetWindowTextW(app.status, L"CSV exported.");
             } else {
-                showError(L"Não foi possível salvar o CSV. Verifique se ele está aberto em outro programa.");
+                showError(L"Could not save the CSV. Check whether it is open in another program.");
             }
             CoTaskMemFree(path);
         }
@@ -323,10 +335,11 @@ void layout() {
     MoveWindow(app.summary, margin, bottom, width - buttonWidth - gap, rowHeight, TRUE);
     MoveWindow(app.save, right - buttonWidth, bottom, buttonWidth, rowHeight, TRUE);
 
-    const int rateWidth = px(140);
+    const int rateWidth = px(120), depthWidth = px(110);
     ListView_SetColumnWidth(app.list, 1, rateWidth);
-    ListView_SetColumnWidth(app.list, 0,
-                            std::max(px(100), width - rateWidth - GetSystemMetricsForDpi(SM_CXVSCROLL, app.dpi) - px(4)));
+    ListView_SetColumnWidth(app.list, 2, depthWidth);
+    const int scrollbar = GetSystemMetricsForDpi(SM_CXVSCROLL, app.dpi);
+    ListView_SetColumnWidth(app.list, 0, std::max(px(100), width - rateWidth - depthWidth - scrollbar - px(4)));
 
     // A disabled button gets no mouse messages; they go to the parent window
     // instead, so the hint is attached to the button's area of the parent.
@@ -356,21 +369,21 @@ HWND addControl(const wchar_t* type, const wchar_t* text, DWORD style, int id = 
 }
 
 void createControls() {
-    app.label = addControl(WC_STATICW, L"Pasta com os áudios:", 0);
+    app.label = addControl(WC_STATICW, L"Audio folder:", 0);
     app.edit = addControl(WC_EDITW, L"", WS_TABSTOP | ES_AUTOHSCROLL, kFolderEdit, WS_EX_CLIENTEDGE);
-    app.browse = addControl(WC_BUTTONW, L"&Procurar…", WS_TABSTOP, kBrowse);
+    app.browse = addControl(WC_BUTTONW, L"&Browse…", WS_TABSTOP, kBrowse);
     app.run = addControl(WC_BUTTONW, L"&Run", WS_TABSTOP | BS_DEFPUSHBUTTON, kRun);
     app.status = addControl(WC_STATICW, L"", SS_CENTERIMAGE | SS_ENDELLIPSIS);
     app.progress = addControl(PROGRESS_CLASSW, L"", 0);
     ShowWindow(app.progress, SW_HIDE);
     app.list = addControl(WC_LISTVIEWW, L"", WS_TABSTOP | LVS_REPORT | LVS_SHOWSELALWAYS, kList, WS_EX_CLIENTEDGE);
     app.summary = addControl(WC_STATICW, L"", SS_CENTERIMAGE | SS_ENDELLIPSIS);
-    app.save = addControl(WC_BUTTONW, L"&Exportar CSV…", WS_TABSTOP, kExport);
+    app.save = addControl(WC_BUTTONW, L"&Export CSV…", WS_TABSTOP, kExport);
     SendMessageW(app.edit, EM_SETLIMITTEXT, 32767, 0);
 
     ListView_SetExtendedListViewStyle(app.list, LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER | LVS_EX_LABELTIP);
-    std::wstring titles[] = {L"Música", L"Sampling rate"};
-    for (int i = 0; i < 2; ++i) {
+    std::wstring titles[] = {L"Song", L"Sampling rate", L"Bit depth"};
+    for (int i = 0; i < 3; ++i) {
         LVCOLUMNW column{};
         column.mask = LVCF_TEXT | LVCF_FMT;
         column.fmt = i == 0 ? LVCFMT_LEFT : LVCFMT_RIGHT;

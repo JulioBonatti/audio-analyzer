@@ -1,35 +1,38 @@
 # Audio Analyzer
 
-App para Windows que mostra o sampling rate de todos os áudios de uma pasta e exporta o resultado para CSV.
-É um único `.exe` em C++ (Win32), sem instalação nem dependências.
+Windows app that shows the sampling rate and bit depth of every audio file in a folder and exports the result to CSV.
+It is a single C++ (Win32) `.exe` with no installer and no dependencies.
 
-## Uso
+## Usage
 
-1. Abra `AudioAnalyzer.exe` (pelo WSL: `./build/AudioAnalyzer.exe`).
-2. Escolha a pasta em **Procurar…** ou cole o endereço. Caminhos do WSL (`/home/...`) funcionam se o `.exe` estiver dentro do WSL.
-3. Clique em **Run** e, se quiser, em **Exportar CSV…**.
+1. Open `AudioAnalyzer.exe` (from WSL: `./build/AudioAnalyzer.exe`).
+2. Pick the folder with **Browse…** or paste its path. WSL paths (`/home/...`) work if the `.exe` is stored inside WSL.
+3. Click **Run** and, optionally, **Export CSV…**.
 
-São analisados os arquivos que estão diretamente na pasta; subpastas são ignoradas.
+Only files directly inside the folder are analyzed; subfolders are ignored.
 
-Formatos: MP3/MP2, FLAC, WAV, AIFF, M4A/M4B (AAC, ALAC), AAC, OGG, Opus, Speex, WMA, APE, WavPack, DSF, CAF, MKA e WebM.
+Formats: MP3/MP2, FLAC, WAV, AIFF, M4A/M4B (AAC, ALAC), AAC, OGG, Opus, Speex, WMA, APE, WavPack, DSF, CAF, MKA and WebM.
 
-## Observações
+## Reading the results
 
-- O app lê só os cabeçalhos, sem decodificar o áudio. Ele mostra o sampling rate **declarado** pelo arquivo e não detecta
-  áudio convertido de uma qualidade menor (para isso é preciso ver o espectro, como no Spek).
-- Opus sempre aparece como 48000 Hz, a taxa em que o formato é decodificado.
-- Em `.aac` puro com HE-AAC, o valor pode ser metade do real, porque o cabeçalho só traz a taxa base.
-- O CSV usa o separador de listas do Windows (`;` ou `,`), para o Excel abrir já em colunas.
+- **Bit depth** only exists in uncompressed or lossless audio (WAV, AIFF, FLAC, ALAC...). Lossy formats such as MP3, AAC
+  and Opus do not store samples with a fixed depth, so they show `N/A (lossy)` (`lossy` in the CSV).
+- The app reads only the file headers, without decoding the audio. It shows what the file **declares** and does not detect
+  audio converted from a lower quality source, such as an MP3 saved as 24-bit FLAC. That requires looking at the
+  spectrum, as Spek does.
+- Opus always shows 48000 Hz, the rate at which the format is decoded.
+- For raw `.aac` files with HE-AAC the sampling rate may be half the real one, because the header only holds the base rate.
+- The CSV uses the Windows list separator (`;` or `,`) so that Excel opens it already split into columns.
 
-## Requisitos
+## Requirements
 
-| Para | Precisa de |
+| To | You need |
 |---|---|
-| Rodar o app | Windows 10 (versão 1703) ou mais novo, 64 bits. Nada a instalar. |
-| Compilar | Ubuntu ou WSL com CMake 3.16+, Make e MinGW-w64 (GCC com C++17) |
-| Rodar os testes | Linux ou WSL com CMake, Make, `g++` e `ffmpeg` |
+| Run the app | 64-bit Windows 10 (version 1703) or later. Nothing to install. |
+| Build | Ubuntu or WSL with CMake 3.16+, Make and MinGW-w64 (GCC with C++17) |
+| Run the tests | Linux or WSL with CMake, Make, `g++` and `ffmpeg` |
 
-Para instalar tudo no Ubuntu/WSL:
+To install everything on Ubuntu/WSL:
 
 ```sh
 sudo apt update
@@ -38,18 +41,18 @@ sudo apt install cmake make g++-mingw-w64-x86-64-posix g++ ffmpeg
 
 ## Build
 
-Na raiz do projeto:
+From the project root:
 
 ```sh
 cmake -S . -B build -DCMAKE_TOOLCHAIN_FILE=cmake/mingw-w64.cmake
 cmake --build build
 ```
 
-O executável fica em `build/AudioAnalyzer.exe`. Ele pode ser copiado sozinho para qualquer pasta do Windows.
+The executable is `build/AudioAnalyzer.exe`. It can be copied on its own to any Windows folder.
 
-## Testes
+## Tests
 
-Os testes rodam no Linux, por isso usam uma pasta de build separada:
+The tests run on Linux, so they use a separate build folder:
 
 ```sh
 cmake -S . -B build-tests
@@ -57,4 +60,5 @@ cmake --build build-tests
 ctest --test-dir build-tests --output-on-failure
 ```
 
-Eles geram áudios com o `ffmpeg` em vários formatos e taxas e conferem o sampling rate detectado. A interface não é coberta.
+They generate audio with `ffmpeg` in several formats, rates and bit depths and check the detected values. The interface is
+not covered.
