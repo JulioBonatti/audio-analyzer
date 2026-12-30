@@ -23,11 +23,15 @@ struct AudioInfo {
     uint32_t sampleRate; // Hz
     SampleKind kind;
     uint32_t bitDepth; // only meaningful for Integer and Float
+    uint32_t bitrate = 0; // average of the audio stream in bits per second, 0 if unknown
 };
 
-// Sampling rate and bit depth, read from the file headers without decoding the audio.
+// Sampling rate, bit depth and bitrate, read from the file structure without decoding the audio.
 // The format is detected from the content, so a wrong extension is harmless.
 std::optional<AudioInfo> readAudioInfo(const std::filesystem::path& file);
+
+// Bits per second to kbps, rounded.
+uint32_t toKbps(uint32_t bitrate);
 
 // "16", "32 float", "lossy", or empty if unknown.
 std::string bitDepthText(const AudioInfo& info);

@@ -46,6 +46,14 @@ Info lossless(Rate rate, uint64_t bits, bool isFloat = false) {
     return AudioInfo{*rate, isFloat ? SampleKind::Float : SampleKind::Integer, static_cast<uint32_t>(bits)};
 }
 
+// Sets the average bitrate of `samples` samples per channel stored in `bytes` bytes.
+Info withBitrate(Info info, double bytes, double samples) {
+    if (!info || !(bytes > 0 && samples > 0)) return info;
+    const double bitrate = bytes * 8 * info->sampleRate / samples;
+    if (bitrate >= 100 && bitrate < 2e9) info->bitrate = static_cast<uint32_t>(std::lround(bitrate));
+    return info;
+}
+
 Info unknownDepth(Rate rate) { return lossless(rate, 0); }
 
 Rate fromInt(uint64_t v) {
@@ -135,6 +143,22 @@ private:
     uint64_t size_ = 0;
 };
 
+// ----------------------------------------------------------------------- FLAC
+
+Info parseFlac(File& f, uint64_t base) {
+    Bytes b;
+    if (!f.read(base + 18, 8, b)) return std::nullopt;
+    const Info info = fromFlac(b.data());
+    const uint64_t samples = be(&b[3], 5) & 0xFFFFFFFFF;
+    // Skip the metadata, which may include a large cover image.
+    uint64_t pos = base + 4;
+    while (f.read(pos, 4, b)) {
+        pos += 4 + be(&b[1], 3);
+        if (b[0] & 0x80) break;
+    }
+    return pos < f.size() ? withBitrate(info, static_cast<double>(f.size() - pos), static_cast<double>(samples)) : info;
+}
+
 // ---------------------------------------------------------------- RIFF / AIFF
 
 Info parseWav(File& f, uint64_t base) {
@@ -150,7 +174,8 @@ Info parseWav(File& f, uint64_t base) {
                 tag = le(&b[24], 2);
                 if (const uint64_t valid = le(&b[18], 2)) bits = valid;
             }
-            return fromWaveFormat(tag, fromInt(le(&b[4], 4)), bits);
+            const Rate rate = fromInt(le(&b[4], 4));
+            return withBitrate(fromWaveFormat(tag, rate, bits), static_cast<double>(le(&b[8], 4)), rate.value_or(0));
         }
         pos += 8 + size + (size & 1);
     }
@@ -182,8 +207,11 @@ Info parseAiff(File& f, uint64_t base) {
             const int exponent = static_cast<int>(be(&b[8], 2) & 0x7FFF) - 16383 - 63;
             const Rate rate = fromDouble(std::ldexp(static_cast<double>(be(&b[10], 8)), exponent));
             const uint64_t bits = be(&b[6], 2);
-            if (b.size() < 22) return lossless(rate, bits); // plain AIFF is always PCM
-            return fromPcmCode(&b[18], rate, bits);
+            // Plain AIFF is always PCM.
+            const Info info = b.size() < 22 ? lossless(rate, bits) : fromPcmCode(&b[18], rate, bits);
+            if (!info || info->kind == SampleKind::Lossy) return info;
+            const uint64_t frameBytes = be(&b[0], 2) * ((info->bitDepth + 7) / 8);
+            return withBitrate(info, static_cast<double>(frameBytes), 1);
         }
         pos += 8 + size + (size & 1);
     }
@@ -192,23 +220,65 @@ Info parseAiff(File& f, uint64_t base) {
 
 // ------------------------------------------------------------------------ Ogg
 
+struct OggPage {
+    uint8_t flags;
+    uint64_t granule; // position in samples at the end of the page
+    uint32_t serial;
+    uint64_t body;
+    uint64_t end;
+};
+
+constexpr uint64_t kNoGranule = ~uint64_t{0};
+
+std::optional<OggPage> readOggPage(File& f, uint64_t pos) {
+    const Bytes b = f.readUpTo(pos, 27 + 255);
+    if (b.size() < 27 || !is(b.data(), "OggS") || b.size() < 27u + b[26]) return std::nullopt;
+    OggPage page{b[5], le(&b[6], 8), static_cast<uint32_t>(le(&b[14], 4)), pos + 27 + b[26], 0};
+    page.end = page.body;
+    for (size_t i = 0; i < b[26]; ++i) page.end += b[27 + i];
+    return page;
+}
+
+Info oggBitrate(File& f, const Info& info, uint32_t serial, uint64_t pos, uint64_t preSkip) {
+    // Header pages (which may hold a cover image) have no position yet.
+    auto page = readOggPage(f, pos);
+    while (page && (page->granule == 0 || page->granule == kNoGranule)) {
+        pos = page->end;
+        page = readOggPage(f, pos);
+    }
+    if (!page) return info;
+
+    // The last page tells the length. A page is at most 65307 bytes long.
+    const uint64_t tailStart = f.size() > 131072 ? f.size() - 131072 : 0;
+    const Bytes tail = f.readUpTo(tailStart, 131072);
+    for (size_t i = tail.size() >= 27 ? tail.size() - 26 : 0; i-- > 0;) {
+        if (!is(&tail[i], "OggS") || le(&tail[i + 14], 4) != serial) continue;
+        const uint64_t samples = le(&tail[i + 6], 8);
+        if (samples == kNoGranule || samples <= preSkip) continue;
+        return withBitrate(info, static_cast<double>(f.size() - pos), static_cast<double>(samples - preSkip));
+    }
+    return info;
+}
+
 Info parseOgg(File& f, uint64_t base) {
-    Bytes b;
     uint64_t pos = base;
     // Every stream announces itself in a "beginning of stream" page up front.
-    while (f.read(pos, 27, b) && is(b.data(), "OggS") && (b[5] & 0x02)) {
-        const uint8_t segments = b[26];
-        if (!f.read(pos + 27, segments, b)) return std::nullopt;
-        uint64_t size = 0;
-        for (uint8_t s : b) size += s;
-        pos += 27 + segments;
-
-        const Bytes p = f.readUpTo(pos, size);
-        if (p.size() >= 16 && is(p.data(), "\x01vorbis")) return lossy(fromInt(le(&p[12], 4)));
-        if (p.size() >= 8 && is(p.data(), "OpusHead")) return lossy(kOpusRate);
-        if (p.size() >= 31 && is(p.data(), "\x7f" "FLAC")) return fromFlac(&p[27]);
-        if (p.size() >= 40 && is(p.data(), "Speex   ")) return lossy(fromInt(le(&p[36], 4)));
-        pos += size;
+    for (auto page = readOggPage(f, pos); page && (page->flags & 0x02); page = readOggPage(f, pos)) {
+        pos = page->end;
+        const Bytes p = f.readUpTo(page->body, page->end - page->body);
+        Info info;
+        uint64_t preSkip = 0;
+        if (p.size() >= 16 && is(p.data(), "\x01vorbis")) {
+            info = lossy(fromInt(le(&p[12], 4)));
+        } else if (p.size() >= 12 && is(p.data(), "OpusHead")) {
+            info = lossy(kOpusRate);
+            preSkip = le(&p[10], 2);
+        } else if (p.size() >= 31 && is(p.data(), "\x7f" "FLAC")) {
+            info = fromFlac(&p[27]);
+        } else if (p.size() >= 40 && is(p.data(), "Speex   ")) {
+            info = lossy(fromInt(le(&p[36], 4)));
+        }
+        if (info) return oggBitrate(f, info, page->serial, pos, preSkip);
     }
     return std::nullopt;
 }
@@ -266,7 +336,8 @@ Rate parseAudioSpecificConfig(const uint8_t* data, size_t size) {
     return rate;
 }
 
-Rate parseEsds(const Bytes& b) {
+Info parseEsds(const Bytes& b) {
+    uint32_t bitrate = 0;
     size_t pos = 4; // version + flags
     while (pos < b.size()) {
         const uint8_t tag = b[pos++];
@@ -285,10 +356,13 @@ Rate parseEsds(const Bytes& b) {
             if (flags & 0x20) pos += 2;
         } else if (tag == 0x04) { // decoder config: only AAC has a config we parse
             if (pos >= b.size() || (b[pos] != 0x40 && (b[pos] < 0x66 || b[pos] > 0x68))) break;
+            if (pos + 13 <= b.size()) bitrate = static_cast<uint32_t>(be(&b[pos + 9], 4));
             pos += 13;
         } else if (tag == 0x05) {
             if (pos >= b.size()) break;
-            return parseAudioSpecificConfig(&b[pos], std::min(len, b.size() - pos));
+            Info info = lossy(parseAudioSpecificConfig(&b[pos], std::min(len, b.size() - pos)));
+            if (info) info->bitrate = bitrate;
+            return info;
         } else {
             pos += len;
         }
@@ -297,9 +371,9 @@ Rate parseEsds(const Bytes& b) {
 }
 
 struct Box {
-    char type[4];
-    uint64_t body;
-    uint64_t end;
+    char type[4] = {};
+    uint64_t body = 0;
+    uint64_t end = 0;
     bool operator==(std::string_view t) const { return std::memcmp(type, t.data(), 4) == 0; }
 };
 
@@ -339,7 +413,7 @@ Info parseCodecBoxes(File& f, uint64_t pos, uint64_t end, Rate entryRate, bool i
     while (auto box = readBox(f, pos, end)) {
         Info info;
         if (*box == "esds") {
-            info = lossy(parseEsds(f.readUpTo(box->body, std::min<uint64_t>(box->end - box->body, 4096))));
+            info = parseEsds(f.readUpTo(box->body, std::min<uint64_t>(box->end - box->body, 4096)));
         } else if (*box == "alac" && f.read(box->body, 28, b)) {
             info = lossless(fromInt(be(&b[24], 4)), b[9]);
         } else if (*box == "dfLa" && f.read(box->body, 22, b)) {
@@ -357,7 +431,7 @@ Info parseCodecBoxes(File& f, uint64_t pos, uint64_t end, Rate entryRate, bool i
     return std::nullopt;
 }
 
-Info parseSoundTrack(File& f, const Box& trak) {
+Info parseSampleEntry(File& f, const Box& trak) {
     Bytes b;
     const auto mdia = findBox(f, trak.body, trak.end, "mdia");
     if (!mdia) return std::nullopt;
@@ -391,12 +465,47 @@ Info parseSoundTrack(File& f, const Box& trak) {
     return fromPcmCode(reinterpret_cast<const uint8_t*>(entry->type), rate, bits);
 }
 
+// Average bitrate from the size of every sample and the track duration.
+Info trackBitrate(File& f, const Box& trak, Info info) {
+    Bytes b;
+    const auto mdia = findBox(f, trak.body, trak.end, "mdia");
+    if (!info || !mdia) return info;
+    const auto mdhd = findBox(f, mdia->body, mdia->end, "mdhd");
+    if (!mdhd) return info;
+    const auto minf = findBox(f, mdia->body, mdia->end, "minf");
+    if (!minf) return info;
+    const auto stbl = findBox(f, minf->body, minf->end, "stbl");
+    if (!stbl) return info;
+    const auto stsz = findBox(f, stbl->body, stbl->end, "stsz");
+    if (!stsz) return info;
+    if (!f.read(mdhd->body, 20, b)) return info;
+
+    uint64_t timescale = be(&b[12], 4), duration = be(&b[16], 4);
+    if (b[0] == 1) {
+        if (!f.read(mdhd->body, 32, b)) return info;
+        timescale = be(&b[20], 4);
+        duration = be(&b[24], 8);
+    }
+    if (timescale == 0 || !f.read(stsz->body, 12, b)) return info;
+
+    const uint64_t sampleSize = be(&b[4], 4), count = be(&b[8], 4);
+    if (sampleSize == 1) return info; // old QuickTime files count samples here, not bytes
+    double bytes = static_cast<double>(sampleSize) * static_cast<double>(count);
+    if (sampleSize == 0) {
+        const uint64_t table = stsz->body + 12;
+        const Bytes sizes = f.readUpTo(table, std::min(count * 4, stsz->end > table ? stsz->end - table : 0));
+        for (size_t i = 0; i + 4 <= sizes.size(); i += 4) bytes += static_cast<double>(be(&sizes[i], 4));
+    }
+    const double seconds = static_cast<double>(duration) / static_cast<double>(timescale);
+    return withBitrate(info, bytes, seconds * info->sampleRate);
+}
+
 Info parseMp4(File& f, uint64_t base) {
     const auto moov = findBox(f, base, f.size(), "moov");
     if (!moov) return std::nullopt;
     uint64_t pos = moov->body;
     while (auto trak = findBox(f, pos, moov->end, "trak")) {
-        if (const Info info = parseSoundTrack(f, *trak)) return info;
+        if (const Info info = parseSampleEntry(f, *trak)) return trackBitrate(f, *trak, info);
         pos = trak->end;
     }
     return std::nullopt;
@@ -446,14 +555,9 @@ Bytes readValue(File& f, const Element& parent, uint64_t id, uint64_t limit) {
     return e ? f.readUpTo(e->body, std::min(e->end - e->body, limit)) : Bytes{};
 }
 
-Info parseMatroska(File& f, uint64_t base) {
-    const auto segment = findElement(f, base, f.size(), 0x18538067);
-    const auto tracks =
-        segment ? findElement(f, segment->body, segment->end, 0x1654AE6B) : std::nullopt;
-    if (!tracks) return std::nullopt;
-
-    uint64_t pos = tracks->body;
-    while (auto track = findElement(f, pos, tracks->end, 0xAE)) {
+Info parseMatroskaTracks(File& f, const Element& tracks) {
+    uint64_t pos = tracks.body;
+    while (auto track = findElement(f, pos, tracks.end, 0xAE)) {
         pos = track->end;
         const auto audio = findElement(f, track->body, track->end, 0xE1);
         if (!audio) continue;
@@ -482,6 +586,33 @@ Info parseMatroska(File& f, uint64_t base) {
     return std::nullopt;
 }
 
+// Average bitrate from the size of all clusters, only possible if audio is all there is.
+Info matroskaBitrate(File& f, const Element& segment, const Element& tracks, const Info& info) {
+    const auto first = findElement(f, tracks.body, tracks.end, 0xAE);
+    if (!first || findElement(f, first->end, tracks.end, 0xAE)) return info;
+    const auto header = findElement(f, segment.body, segment.end, 0x1549A966);
+    if (!header) return info;
+    const Bytes length = readValue(f, *header, 0x4489, 8);
+    const Bytes scale = readValue(f, *header, 0x2AD7B1, 8);
+    const double tick = scale.empty() ? 1e6 : static_cast<double>(be(scale.data(), static_cast<int>(scale.size())));
+    const double seconds = beFloat(length.data(), static_cast<int>(length.size())) * tick / 1e9;
+
+    double bytes = 0;
+    uint64_t pos = segment.body;
+    while (const auto e = readElement(f, pos, segment.end)) {
+        if (e->id == 0x1F43B675) bytes += static_cast<double>(e->end - e->body);
+        pos = e->end;
+    }
+    return withBitrate(info, bytes, seconds * info->sampleRate);
+}
+
+Info parseMatroska(File& f, uint64_t base) {
+    const auto segment = findElement(f, base, f.size(), 0x18538067);
+    const auto tracks = segment ? findElement(f, segment->body, segment->end, 0x1654AE6B) : std::nullopt;
+    const Info info = tracks ? parseMatroskaTracks(f, *tracks) : std::nullopt;
+    return info ? matroskaBitrate(f, *segment, *tracks, info) : info;
+}
+
 // ------------------------------------------------------------------ ASF (WMA)
 
 constexpr std::string_view kAsfHeader("\x30\x26\xB2\x75\x8E\x66\xCF\x11\xA6\xD9\x00\xAA\x00\x62\xCE\x6C", 16);
@@ -496,7 +627,9 @@ Info parseAsf(File& f, uint64_t base) {
         const uint64_t size = le(&b[16], 8);
         if (size < 24 || size > end - pos) break;
         if (is(b.data(), kAsfStream) && f.read(pos + 24, 70, b) && is(b.data(), kAsfAudio)) {
-            return fromWaveFormat(le(&b[54], 2), fromInt(le(&b[58], 4)), le(&b[68], 2));
+            const Rate rate = fromInt(le(&b[58], 4));
+            return withBitrate(fromWaveFormat(le(&b[54], 2), rate, le(&b[68], 2)), static_cast<double>(le(&b[62], 4)),
+                               rate.value_or(0));
         }
         pos += size;
     }
@@ -513,7 +646,25 @@ Info parseApe(File& f, uint64_t base) {
         return lossless(fromInt(le(&b[12], 4)), flags & 1 ? 8 : flags & 8 ? 24 : 16);
     }
     const uint64_t header = base + le(&b[8], 4);
-    return f.read(header + 16, 8, b) ? lossless(fromInt(le(&b[4], 4)), le(b.data(), 2)) : Info{};
+    if (!f.read(base + 24, 8, b)) return std::nullopt;
+    const uint64_t bytes = le(b.data(), 8);
+    if (!f.read(header, 24, b)) return std::nullopt;
+    const uint64_t blocksPerFrame = le(&b[4], 4), finalBlocks = le(&b[8], 4), frames = le(&b[12], 4);
+    const uint64_t samples = frames ? (frames - 1) * blocksPerFrame + finalBlocks : 0;
+    return withBitrate(lossless(fromInt(le(&b[20], 4)), le(&b[16], 2)), static_cast<double>(bytes),
+                       static_cast<double>(samples));
+}
+
+// End of the audio data: leaves out ID3v1 and APEv2 tags, which may hold a cover image.
+uint64_t endBeforeTags(File& f) {
+    uint64_t end = f.size();
+    Bytes b;
+    if (end >= 128 && f.read(end - 128, 3, b) && is(b.data(), "TAG")) end -= 128;
+    if (end >= 32 && f.read(end - 32, 32, b) && is(b.data(), "APETAGEX")) {
+        const uint64_t size = le(&b[12], 4) + (b[23] & 0x80 ? 32 : 0); // optional header
+        if (size <= end) end -= size;
+    }
+    return end;
 }
 
 Info parseWavPack(File& f, uint64_t base) {
@@ -523,12 +674,16 @@ Info parseWavPack(File& f, uint64_t base) {
     if (!f.read(base, 32, b)) return std::nullopt;
     const uint64_t flags = le(&b[24], 4);
     if (flags & 0x80000000) return std::nullopt; // DSD: the header does not hold the real rate
-    const auto withRate = [flags](Rate rate) {
-        if (flags & 0x08) return lossy(rate); // hybrid mode: this file alone is lossy
-        if (flags & 0x80) return lossless(rate, 32, true);
+    const uint64_t samples = le(&b[12], 4) == 0xFFFFFFFF ? 0 : le(&b[12], 4) | uint64_t{b[11]} << 32;
+    const uint64_t audioEnd = endBeforeTags(f);
+    const double bytes = audioEnd > base ? static_cast<double>(audioEnd - base) : 0;
+    const auto withRate = [=](Rate rate) {
         const uint64_t container = 8 * ((flags & 3) + 1);
         const uint64_t unused = flags >> 13 & 0x1F;
-        return lossless(rate, container > unused ? container - unused : 0);
+        Info info = lossless(rate, container > unused ? container - unused : 0);
+        if (flags & 0x80) info = lossless(rate, 32, true);
+        if (flags & 0x08) info = lossy(rate); // hybrid mode: this file alone is lossy
+        return withBitrate(info, bytes, static_cast<double>(samples));
     };
     const size_t index = flags >> 23 & 0xF;
     if (index < rates.size()) return withRate(rates[index]);
@@ -564,7 +719,7 @@ uint64_t cafAlacDepth(File& f, uint64_t base) {
     return 0;
 }
 
-Info parseCaf(File& f, uint64_t base) {
+Info parseCafDescription(File& f, uint64_t base) {
     Bytes b;
     if (!f.read(base + 20, 32, b)) return std::nullopt;
     // Audio description: rate (double), format id, flags, ..., bits per channel.
@@ -581,14 +736,36 @@ Info parseCaf(File& f, uint64_t base) {
     return fromPcmCode(p + 8, rate, 0);
 }
 
+Info parseCaf(File& f, uint64_t base) {
+    const Info info = parseCafDescription(f, base);
+    Bytes b;
+    if (!info || !f.read(base + 36, 8, b)) return info;
+    const uint64_t packetBytes = be(&b[0], 4), packetFrames = be(&b[4], 4);
+    if (packetBytes && packetFrames) {
+        return withBitrate(info, static_cast<double>(packetBytes), static_cast<double>(packetFrames));
+    }
+    // Variable packets: total data size over the frame count of the packet table.
+    double bytes = 0, frames = 0;
+    for (uint64_t pos = base + 8; f.read(pos, 12, b);) {
+        const uint64_t size = std::min(be(&b[4], 8), f.size() - pos - 12); // all ones = until the end
+        if (is(b.data(), "data")) bytes = static_cast<double>(size) - 4;
+        if (is(b.data(), "pakt") && f.read(pos + 20, 8, b)) frames = static_cast<double>(be(b.data(), 8));
+        pos += 12 + size;
+    }
+    return withBitrate(info, bytes, frames);
+}
+
 // ----------------------------------------------------- MPEG audio (MP3) / ADTS
 
 struct Frame {
     uint32_t rate;
     uint32_t length;
+    uint32_t samples;
+    uint32_t bitrate;   // 0 for ADTS, which does not declare it
     uint32_t signature; // fields that never change between frames of one stream
 };
 
+// Needs 7 readable bytes.
 std::optional<Frame> parseFrame(const uint8_t* p) {
     if (p[0] != 0xFF || (p[1] & 0xE0) != 0xE0) return std::nullopt;
     const int layerBits = p[1] >> 1 & 3;
@@ -598,7 +775,8 @@ std::optional<Frame> parseFrame(const uint8_t* p) {
         const size_t index = p[2] >> 2 & 0xF;
         const uint32_t length = (p[3] & 3u) << 11 | p[4] << 3 | p[5] >> 5;
         if (index >= kAacRates.size() || length < 7) return std::nullopt;
-        return Frame{kAacRates[index], length, static_cast<uint32_t>(p[1] << 8 | (p[2] & 0xFC))};
+        return Frame{kAacRates[index], length, 1024 * ((p[6] & 3u) + 1), 0,
+                     static_cast<uint32_t>(p[1] << 8 | (p[2] & 0xFC))};
     }
 
     static constexpr uint16_t bitrates[5][15] = {
@@ -623,7 +801,69 @@ std::optional<Frame> parseFrame(const uint8_t* p) {
     const uint32_t length = layer == 1               ? (12 * bitrate / rate + padding) * 4
                             : (layer == 3 && !v1) ? 72 * bitrate / rate + padding
                                                   : 144 * bitrate / rate + padding;
-    return Frame{rate, length, static_cast<uint32_t>((p[1] & 0xFE) << 8 | (p[2] & 0x0C))};
+    const uint32_t samples = layer == 1 ? 384 : (layer == 3 && !v1) ? 576 : 1152;
+    return Frame{rate, length, samples, bitrate, static_cast<uint32_t>((p[1] & 0xFE) << 8 | (p[2] & 0x0C))};
+}
+
+struct FrameTotals {
+    double bytes = 0;
+    double samples = 0;
+    bool constant = true;
+};
+
+// Adds up consecutive frames until `limit` bytes or the end of the stream.
+FrameTotals walkFrames(File& f, uint64_t pos, const Frame& first, uint64_t limit) {
+    FrameTotals totals;
+    Bytes b;
+    uint64_t start = pos;
+    while (totals.bytes < static_cast<double>(limit)) {
+        if (pos + 7 > start + b.size()) {
+            start = pos;
+            b = f.readUpTo(start, 256 * 1024);
+            if (b.size() < 7) break;
+        }
+        const auto frame = parseFrame(&b[pos - start]);
+        if (!frame || frame->signature != first.signature) break;
+        totals.bytes += frame->length;
+        totals.samples += frame->samples;
+        totals.constant = totals.constant && frame->bitrate == first.bitrate;
+        pos += frame->length;
+    }
+    return totals;
+}
+
+Info mpegInfo(File& f, uint64_t pos, const Frame& first) {
+    Info info = lossy(first.rate);
+    const Bytes b = f.readUpTo(pos, 64);
+    if (first.bitrate && b.size() == 64) {
+        // Encoders may store the totals in the first frame, after the side information.
+        const bool v1 = (b[1] >> 3 & 3) == 3, mono = b[3] >> 6 == 3;
+        const uint8_t* tag = &b[4 + (v1 ? (mono ? 17 : 32) : (mono ? 9 : 17))];
+        double frames = 0, bytes = 0;
+        if (is(tag, "Info")) { // constant bitrate: any audio frame has it
+            Bytes next;
+            const auto frame = f.read(pos + first.length, 7, next) ? parseFrame(next.data()) : std::nullopt;
+            info->bitrate = frame ? frame->bitrate : first.bitrate;
+            return info;
+        }
+        if (is(tag, "Xing") && (be(tag + 4, 4) & 3) == 3) {
+            frames = static_cast<double>(be(tag + 8, 4));
+            bytes = static_cast<double>(be(tag + 12, 4));
+        } else if (is(&b[36], "VBRI")) {
+            bytes = static_cast<double>(be(&b[46], 4));
+            frames = static_cast<double>(be(&b[50], 4));
+        }
+        if (frames > 0 && bytes > 0) return withBitrate(info, bytes, frames * first.samples);
+    }
+
+    // No totals: the whole file is only read if the bitrate varies at the start.
+    FrameTotals totals = walkFrames(f, pos, first, 512 * 1024);
+    if (first.bitrate && totals.constant) {
+        info->bitrate = first.bitrate;
+        return info;
+    }
+    totals = walkFrames(f, pos, first, f.size());
+    return withBitrate(info, totals.bytes, totals.samples);
 }
 
 Info parseMpeg(File& f, uint64_t base) {
@@ -647,7 +887,7 @@ Info parseMpeg(File& f, uint64_t base) {
             }
             if (matches == 3 || (wholeFile && matches == 2 && pos + 7 > b.size()) ||
                 (wholeFile && start == 0 && pos == b.size())) {
-                return lossy(first->rate);
+                return mpegInfo(f, base + start, *first);
             }
         }
         if (wholeFile) break;
@@ -700,7 +940,7 @@ Info readAudioInfo(const fs::path& path) {
     b.resize(60); // zero padded, so the checks below stay in bounds
     const uint8_t* p = b.data();
 
-    if (is(p, "fLaC")) return fromFlac(p + 18);
+    if (is(p, "fLaC")) return parseFlac(f, base);
     if ((is(p, "RIFF") || is(p, "RF64") || is(p, "BW64")) && is(p + 8, "WAVE")) return parseWav(f, base);
     if (is(p, "FORM") && (is(p + 8, "AIFF") || is(p + 8, "AIFC"))) return parseAiff(f, base);
     if (is(p, "OggS")) return parseOgg(f, base);
@@ -709,10 +949,14 @@ Info readAudioInfo(const fs::path& path) {
     if (is(p, kAsfHeader)) return parseAsf(f, base);
     if (is(p, "MAC ")) return parseApe(f, base);
     if (is(p, "wvpk")) return parseWavPack(f, base);
-    if (is(p, "DSD ") && is(p + 28, "fmt ")) return lossless(fromInt(le(p + 56, 4)), 1); // DSD is always 1-bit
+    if (is(p, "DSD ") && is(p + 28, "fmt ")) { // DSD is always 1-bit
+        return withBitrate(lossless(fromInt(le(p + 56, 4)), 1), static_cast<double>(le(p + 52, 4)), 8);
+    }
     if (is(p, "caff") && is(p + 8, "desc")) return parseCaf(f, base);
     return parseMpeg(f, base);
 }
+
+uint32_t toKbps(uint32_t bitrate) { return (bitrate + 500) / 1000; }
 
 std::string bitDepthText(const AudioInfo& info) {
     switch (info.kind) {
@@ -730,7 +974,9 @@ std::string toCsv(const std::vector<CsvRow>& rows, char separator) {
     csv += separator;
     csv += "Sampling rate (Hz)";
     csv += separator;
-    csv += "Bit depth\r\n";
+    csv += "Bit depth";
+    csv += separator;
+    csv += "Bitrate (kbps)\r\n";
     for (const auto& row : rows) {
         if (row.name.find_first_of(std::string("\"\r\n") + separator) == std::string::npos) {
             csv += row.name;
@@ -746,6 +992,8 @@ std::string toCsv(const std::vector<CsvRow>& rows, char separator) {
         if (row.info) csv += std::to_string(row.info->sampleRate);
         csv += separator;
         if (row.info) csv += bitDepthText(*row.info);
+        csv += separator;
+        if (row.info && row.info->bitrate) csv += std::to_string(toKbps(row.info->bitrate));
         csv += "\r\n";
     }
     return csv;

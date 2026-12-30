@@ -1,4 +1,4 @@
-// Audio Analyzer: lists the sampling rate and bit depth of every audio file in a folder.
+// Audio Analyzer: lists the sampling rate, bit depth and bitrate of every audio file in a folder.
 
 #include "audio_info.hpp"
 
@@ -249,6 +249,8 @@ void finishScan() {
         std::wstring name = song.path.filename().wstring();
         std::wstring rate = song.info ? std::to_wstring(song.info->sampleRate) + L" Hz" : L"Not recognized";
         std::wstring depth = song.info ? depthLabel(*song.info) : L"";
+        std::wstring bitrate;
+        if (song.info) bitrate = song.info->bitrate ? std::to_wstring(toKbps(song.info->bitrate)) + L" kbps" : L"Unknown";
         if (!song.info) ++unknown;
         LVITEMW item{};
         item.mask = LVIF_TEXT;
@@ -257,6 +259,7 @@ void finishScan() {
         const int row = ListView_InsertItem(app.list, &item);
         ListView_SetItemText(app.list, row, 1, rate.data());
         ListView_SetItemText(app.list, row, 2, depth.data());
+        ListView_SetItemText(app.list, row, 3, bitrate.data());
     }
     SendMessageW(app.list, WM_SETREDRAW, TRUE, 0);
     InvalidateRect(app.list, nullptr, TRUE);
@@ -335,11 +338,13 @@ void layout() {
     MoveWindow(app.summary, margin, bottom, width - buttonWidth - gap, rowHeight, TRUE);
     MoveWindow(app.save, right - buttonWidth, bottom, buttonWidth, rowHeight, TRUE);
 
-    const int rateWidth = px(120), depthWidth = px(110);
+    const int rateWidth = px(120), depthWidth = px(110), bitrateWidth = px(90);
     ListView_SetColumnWidth(app.list, 1, rateWidth);
     ListView_SetColumnWidth(app.list, 2, depthWidth);
+    ListView_SetColumnWidth(app.list, 3, bitrateWidth);
     const int scrollbar = GetSystemMetricsForDpi(SM_CXVSCROLL, app.dpi);
-    ListView_SetColumnWidth(app.list, 0, std::max(px(100), width - rateWidth - depthWidth - scrollbar - px(4)));
+    const int fixedWidth = rateWidth + depthWidth + bitrateWidth + scrollbar + px(4);
+    ListView_SetColumnWidth(app.list, 0, std::max(px(100), width - fixedWidth));
 
     // A disabled button gets no mouse messages; they go to the parent window
     // instead, so the hint is attached to the button's area of the parent.
@@ -382,8 +387,8 @@ void createControls() {
     SendMessageW(app.edit, EM_SETLIMITTEXT, 32767, 0);
 
     ListView_SetExtendedListViewStyle(app.list, LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER | LVS_EX_LABELTIP);
-    std::wstring titles[] = {L"Song", L"Sampling rate", L"Bit depth"};
-    for (int i = 0; i < 3; ++i) {
+    std::wstring titles[] = {L"Song", L"Sampling rate", L"Bit depth", L"Bitrate"};
+    for (int i = 0; i < 4; ++i) {
         LVCOLUMNW column{};
         column.mask = LVCF_TEXT | LVCF_FMT;
         column.fmt = i == 0 ? LVCFMT_LEFT : LVCFMT_RIGHT;
@@ -423,7 +428,7 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
         return 0;
     }
     case WM_GETMINMAXINFO:
-        reinterpret_cast<MINMAXINFO*>(lParam)->ptMinTrackSize = {px(520), px(360)};
+        reinterpret_cast<MINMAXINFO*>(lParam)->ptMinTrackSize = {px(560), px(360)};
         return 0;
     case WM_COMMAND:
         switch (LOWORD(wParam)) {
@@ -471,7 +476,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
 
     const UINT dpi = GetDpiForSystem();
     const HWND window = CreateWindowExW(0, L"AudioAnalyzer", L"Audio Analyzer", WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
-                                        CW_USEDEFAULT, CW_USEDEFAULT, MulDiv(760, dpi, 96), MulDiv(560, dpi, 96), nullptr,
+                                        CW_USEDEFAULT, CW_USEDEFAULT, MulDiv(860, dpi, 96), MulDiv(560, dpi, 96), nullptr,
                                         nullptr, instance, nullptr);
     if (!window) return 1;
     ShowWindow(window, show);

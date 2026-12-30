@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Generates files with ffmpeg and checks the detected sampling rates and bit depths.
+# Generates files with ffmpeg and checks the detected sampling rates, bit depths and bitrates.
 # Usage: run.sh <path to the probe executable>
 set -euo pipefail
 probe=$(realpath "$1")
@@ -77,11 +77,62 @@ make 48000 lossy opus.webm -c:a libopus
 make 96000 24 flac_in_mp4.m4a -c:a flac -sample_fmt s32 -f mp4
 make 44100 lossy quicktime.m4a -c:a aac -f mov
 
+# Bitrate: compared with the packet sizes reported by ffprobe (3% tolerance for container overhead).
+check_bitrate() { # <file with 20 seconds of audio>
+    local expected got
+    expected=$(ffprobe -v error -select_streams a:0 -show_entries packet=size -of csv=p=0 "$1" |
+        awk -F, '{ bytes += $1 } END { printf "%.1f", bytes * 8 / 20 / 1000 }')
+    got=$("$probe" "$1" | cut -f2)
+    total=$((total + 1))
+    if ! awk -v e="$expected" -v g="$got" 'BEGIN { d = e - g; if (d < 0) d = -d; exit !(e > 0 && d <= e * 0.03 + 0.6) }'; then
+        echo "FAIL $1: expected about $expected kbps, got $got"
+        failed=$((failed + 1))
+    fi
+}
+
+bitrate() { # <file> [ffmpeg options]
+    local file=$1
+    shift
+    # Noise that alternates between quiet and loud, so that VBR really varies.
+    ffmpeg -v error -y -f lavfi -i "anoisesrc=d=20:r=44100:c=pink:a=0.5:seed=1,volume='0.01+0.9*mod(floor(t/3),2)':eval=frame" \
+        -ac 2 "$@" "$file" </dev/null
+    check_bitrate "$file"
+}
+
+for k in 128 320; do
+    bitrate "br_$k.mp3" -b:a ${k}k
+    bitrate "br_noheader_$k.mp3" -b:a ${k}k -write_xing 0
+done
+bitrate br_vbr.mp3 -q:a 2
+bitrate br_vbr_noheader.mp3 -q:a 2 -write_xing 0
+bitrate br_mpeg2.mp3 -ar 22050 -b:a 64k
+bitrate br.mp2 -b:a 192k
+bitrate br.aac -b:a 128k
+bitrate br.m4a -b:a 256k
+bitrate br_alac.m4a -c:a alac
+bitrate br_pcm.m4a -c:a pcm_s24le -f mov
+bitrate br.ogg -c:a libvorbis -q:a 6
+bitrate br.opus -c:a libopus -b:a 128k
+bitrate br_flac.oga -c:a flac
+bitrate br.webm -c:a libopus -b:a 128k
+bitrate br_flac.mka -c:a flac
+bitrate br.flac
+bitrate br.wav
+bitrate br24.wav -c:a pcm_s24le
+bitrate br.aiff
+bitrate br_float.aifc -c:a pcm_f32be -f aiff
+bitrate br.caf
+bitrate br_alac.caf -c:a alac
+bitrate br.wv
+bitrate br.wma -b:a 128k
+
 # Big ID3 tag (embedded cover), wrong extension, junk before the first frame.
 ffmpeg -v error -f lavfi -i "color=red:s=16x16:d=1" -frames:v 1 cover.png </dev/null
 head -c 900000 /dev/urandom >> cover.png
 ffmpeg -v error -i mp3_44100.mp3 -i cover.png -map 0 -map 1 -c copy cover.mp3 </dev/null
 check 44100/lossy cover.mp3
+ffmpeg -v error -i br.flac -i cover.png -map 0 -map 1 -c copy -disposition:v attached_pic cover.flac </dev/null
+check_bitrate cover.flac
 cp flac_96000.flac renamed.mp3; check 96000/16 renamed.mp3
 { head -c 30000 /dev/zero; cat mp3_48000.mp3; } > junk.mp3; check 48000/lossy junk.mp3
 
