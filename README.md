@@ -21,16 +21,40 @@ Formatos: MP3/MP2, FLAC, WAV, AIFF, M4A/M4B (AAC, ALAC), AAC, OGG, Opus, Speex, 
 - Em `.aac` puro com HE-AAC, o valor pode ser metade do real, porque o cabeçalho só traz a taxa base.
 - O CSV usa o separador de listas do Windows (`;` ou `,`), para o Excel abrir já em colunas.
 
-## Compilação (Ubuntu / WSL)
+## Requisitos
+
+| Para | Precisa de |
+|---|---|
+| Rodar o app | Windows 10 (versão 1703) ou mais novo, 64 bits. Nada a instalar. |
+| Compilar | Ubuntu ou WSL com CMake 3.16+, Make e MinGW-w64 (GCC com C++17) |
+| Rodar os testes | Linux ou WSL com CMake, Make, `g++` e `ffmpeg` |
+
+Para instalar tudo no Ubuntu/WSL:
 
 ```sh
-sudo apt install cmake make g++-mingw-w64-x86-64-posix
+sudo apt update
+sudo apt install cmake make g++-mingw-w64-x86-64-posix g++ ffmpeg
+```
+
+## Build
+
+Na raiz do projeto:
+
+```sh
 cmake -S . -B build -DCMAKE_TOOLCHAIN_FILE=cmake/mingw-w64.cmake
 cmake --build build
 ```
 
-Testes, que rodam no Linux e precisam de `g++` e `ffmpeg`:
+O executável fica em `build/AudioAnalyzer.exe`. Ele pode ser copiado sozinho para qualquer pasta do Windows.
+
+## Testes
+
+Os testes rodam no Linux, por isso usam uma pasta de build separada:
 
 ```sh
-cmake -S . -B build-tests && cmake --build build-tests && ctest --test-dir build-tests --output-on-failure
+cmake -S . -B build-tests
+cmake --build build-tests
+ctest --test-dir build-tests --output-on-failure
 ```
+
+Eles geram áudios com o `ffmpeg` em vários formatos e taxas e conferem o sampling rate detectado. A interface não é coberta.
